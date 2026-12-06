@@ -156,7 +156,7 @@ pub async fn retry_create_producer<Exe: Executor>(
     producer_id: u64,
     producer_name: Option<String>,
     options: &ProducerOptions,
-) -> Result<(String, Option<Vec<u8>>), Error> {
+) -> Result<(String, Option<Vec<u8>>, Option<u64>), Error> {
     *connection = client.manager.get_connection(&addr).await?;
     let mut current_retries = 0u32;
     let start = Instant::now();
@@ -225,7 +225,12 @@ pub async fn retry_create_producer<Exe: Executor>(
                         current_retries + 1,
                     );
                 }
-                return Ok((partial_success.producer_name, schema_version));
+                // the last sequence id the broker stored for this producer name
+                // (deduplication on), -1 when none.
+                let last = partial_success
+                    .last_sequence_id
+                    .and_then(|id| u64::try_from(id).ok());
+                return Ok((partial_success.producer_name, schema_version, last));
             }
             Err(err) => {
                 handle_retry_error(
