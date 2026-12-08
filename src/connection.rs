@@ -357,6 +357,18 @@ enum SendChannel {
     DataTrySend,
 }
 
+type ReceiverShutdown = Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>;
+
+fn shutdown_receiver(shutdown: &ReceiverShutdown) {
+    if let Some(shutdown) = shutdown
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        let _ = shutdown.send(());
+    }
+}
+
 /// An owned type that can send messages like a connection
 //#[derive(Clone)]
 pub struct ConnectionSender<Exe: Executor> {
@@ -364,7 +376,7 @@ pub struct ConnectionSender<Exe: Executor> {
     data_tx: async_channel::Sender<Message>,
     control_tx: async_channel::Sender<Message>,
     registrations: mpsc::UnboundedSender<Register>,
-    receiver_shutdown: Option<oneshot::Sender<()>>,
+    receiver_shutdown: ReceiverShutdown,
     request_id: SerialId,
     error: SharedError,
     executor: Arc<Exe>,
@@ -379,7 +391,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         data_tx: async_channel::Sender<Message>,
         control_tx: async_channel::Sender<Message>,
         registrations: mpsc::UnboundedSender<Register>,
-        receiver_shutdown: oneshot::Sender<()>,
+        receiver_shutdown: ReceiverShutdown,
         request_id: SerialId,
         error: SharedError,
         executor: Arc<Exe>,
@@ -391,7 +403,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
             data_tx,
             control_tx,
             registrations,
-            receiver_shutdown: Some(receiver_shutdown),
+            receiver_shutdown,
             request_id,
             error,
             executor,
@@ -456,6 +468,9 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                             std::io::ErrorKind::TimedOut,
                             "timeout when sending ping to the Pulsar server",
                         )));
+                        // half-open: stop using the connection and close the socket, instead of
+                        // letting a taken error make it look valid again
+                        self.shutdown();
                         Err(ConnectionError::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "timeout when sending ping to the Pulsar server",
@@ -615,12 +630,52 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         .await
     }
 
+    /// Whether the writer or the receiver stopped. This is sticky, unlike the shared error
+    /// which is cleared when taken.
+    fn is_dead(&self) -> bool {
+        self.control_tx.is_closed() || self.registrations.is_closed()
+    }
+
+    /// Stops the receiver and the writer, which closes the socket.
+    fn shutdown(&self) {
+        shutdown_receiver(&self.receiver_shutdown);
+        self.control_tx.close();
+        self.data_tx.close();
+    }
+
+    /// Whether `shutdown` was called, which closes the socket.
+    #[cfg(test)]
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.receiver_shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    }
+
+    /// Simulates a writer stopped by a failed write: further sends fail and the connection
+    /// error is set, for the first engine that notices it to take.
+    #[cfg(test)]
+    pub(crate) fn simulate_writer_failure(&self) {
+        self.control_tx.close();
+        self.error.set(ConnectionError::Disconnected);
+    }
+
+    /// Fails when the writer or the receiver stopped. The writer may still be running when only
+    /// the receiver did (e.g. the broker closed the socket), and what it writes is lost.
+    fn ensure_alive(&self) -> Result<(), ConnectionError> {
+        if self.is_dead() {
+            return Err(ConnectionError::Disconnected);
+        }
+        Ok(())
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn send_flow(
         &self,
         consumer_id: u64,
         message_permits: u32,
     ) -> Result<(), ConnectionError> {
+        self.ensure_alive()?;
         self.control_tx
             .send(messages::flow(consumer_id, message_permits))
             .await?;
@@ -634,6 +689,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         message_ids: Vec<proto::MessageIdData>,
         cumulative: bool,
     ) -> Result<(), ConnectionError> {
+        self.ensure_alive()?;
         self.control_tx
             .send(messages::ack(consumer_id, message_ids, cumulative))
             .await?;
@@ -646,6 +702,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         consumer_id: u64,
         message_ids: Vec<proto::MessageIdData>,
     ) -> Result<(), ConnectionError> {
+        self.ensure_alive()?;
         self.control_tx
             .send(messages::redeliver_unacknowleged_messages(
                 consumer_id,
@@ -1345,6 +1402,8 @@ impl<Exe: Executor> Connection<Exe> {
         let (registrations_tx, registrations_rx) = mpsc::unbounded();
         let error = SharedError::new();
         let (receiver_shutdown_tx, receiver_shutdown_rx) = oneshot::channel();
+        let receiver_shutdown: ReceiverShutdown =
+            Arc::new(std::sync::Mutex::new(Some(receiver_shutdown_tx)));
         let (auth_challenge_tx, mut auth_challenge_rx) = mpsc::unbounded();
         let closed_producers = ClosedProducers::default();
 
@@ -1425,7 +1484,7 @@ impl<Exe: Executor> Connection<Exe> {
             data_tx,
             control_tx,
             registrations_tx,
-            receiver_shutdown_tx,
+            receiver_shutdown,
             SerialId::new(),
             error,
             executor.clone(),
@@ -1446,8 +1505,17 @@ impl<Exe: Executor> Connection<Exe> {
         self.sender.error.remove()
     }
 
+    /// Whether the connection can still be used.
+    ///
+    /// A connection whose writer or receiver stopped is dead for good, whether or not its error
+    /// was already taken with [`Connection::error`]: it is shut down (so that the broker drops
+    /// what is attached to it) and never reported valid again.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn is_valid(&self) -> bool {
+        if self.sender.is_dead() {
+            self.sender.shutdown();
+            return false;
+        }
         !self.sender.error.is_set()
     }
 
@@ -1476,9 +1544,7 @@ impl<Exe: Executor> Drop for Connection<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn drop(&mut self) {
         debug!("dropping connection {} for {}", self.id, self.url);
-        if let Some(shutdown) = self.sender.receiver_shutdown.take() {
-            let _ = shutdown.send(());
-        }
+        self.sender.shutdown();
     }
 }
 

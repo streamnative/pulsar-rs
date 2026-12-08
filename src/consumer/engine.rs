@@ -25,7 +25,7 @@ use crate::{
     producer::Message,
     proto,
     proto::{BaseCommand, CommandCloseConsumer, CommandMessage},
-    retry_op::retry_subscribe_consumer,
+    retry_op::{retry_subscribe_consumer_without_flow, send_initial_flow},
     Error, Executor, Payload, Pulsar,
 };
 
@@ -49,6 +49,11 @@ pub struct ConsumerEngine<Exe: Executor> {
     remaining_messages: i64,
     unacked_message_redelivery_delay: Option<Duration>,
     unacked_messages: HashMap<MessageIdData, Instant>,
+    /// acks (id, cumulative) that could not be sent, re-sent after the next reconnection
+    pending_acks: Vec<(MessageIdData, bool)>,
+    /// the broker closed the consumer: reconnect at the next loop iteration, where a failure
+    /// stops the engine
+    reconnect_requested: bool,
     dead_letter_policy: Option<DeadLetterPolicy>,
     options: ConsumerOptions,
 }
@@ -89,6 +94,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             remaining_messages: batch_size as i64,
             unacked_message_redelivery_delay,
             unacked_messages: HashMap::new(),
+            pending_acks: Vec::new(),
+            reconnect_requested: false,
             dead_letter_policy,
             options,
         }
@@ -127,14 +134,16 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
         loop {
             if !self.connection.is_valid() {
-                if let Some(err) = self.connection.error() {
-                    error!(
-                        "Consumer: connection {} is not valid: {:?}",
-                        self.connection.id(),
-                        err
-                    );
-                    self.reconnect().await?;
-                }
+                // the error may already have been taken by another consumer sharing the
+                // connection, but the connection is dead anyway
+                error!(
+                    "Consumer: connection {} is not valid: {:?}",
+                    self.connection.id(),
+                    self.connection.error()
+                );
+                self.reconnect_or_report().await?;
+            } else if self.reconnect_requested {
+                self.reconnect_or_report().await?;
             }
 
             if let Some(messages_rx) = self.messages_rx.take() {
@@ -186,6 +195,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     Ok(()) => {}
                     Err(ConnectionError::Disconnected) => {
                         debug!("consumer engine: consumer connection disconnected, trying to reconnect");
+                        self.reconnect_or_report().await?;
                         continue;
                     }
                     // we don't need to handle the SlowDown error, since send_flow waits on the
@@ -293,6 +303,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     .send_redeliver_unacknowleged_messages(self.id, vec![message_id.clone()])
                     .await
                 {
+                    // the connection is dead: the next loop iteration reconnects, and the
+                    // broker redelivers the unacked messages on the new subscription
                     error!(
                         "could not ask for redelivery for message {:?}: {:?}",
                         message_id, e
@@ -319,6 +331,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         .send_redeliver_unacknowleged_messages(self.id, ids)
                         .await
                     {
+                        // the connection is dead: the next loop iteration reconnects, and the
+                        // broker redelivers the unacked messages on the new subscription
                         error!("could not ask for redelivery: {:?}", e);
                     } else {
                         for i in h.iter() {
@@ -342,15 +356,22 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn ack(&mut self, message_id: MessageIdData, cumulative: bool) {
-        // FIXME: this does not handle cumulative acks
-        self.unacked_messages.remove(&message_id);
         let res = self
             .connection
             .sender()
-            .send_ack(self.id, vec![message_id], cumulative)
+            .send_ack(self.id, vec![message_id.clone()], cumulative)
             .await;
-        if res.is_err() {
-            error!("ack error: {:?}", res);
+        match res {
+            // FIXME: this does not handle cumulative acks
+            Ok(()) => {
+                self.unacked_messages.remove(&message_id);
+            }
+            Err(e) => {
+                error!("ack error: {:?}", e);
+                // the connection is dead and is reconnected by the next loop iteration, which
+                // re-sends the ack
+                self.pending_acks.push((message_id, cumulative));
+            }
         }
     }
 
@@ -418,7 +439,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     self.debug_format()
                 );
 
-                self.reconnect().await?;
+                self.reconnect_requested = true;
             }
             unexpected => {
                 let r#type = proto::base_command::Type::try_from(unexpected.command.r#type)
@@ -621,8 +642,52 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         Ok(())
     }
 
+    /// Re-sends the acks that failed on the previous connection. The message ids are still valid
+    /// for the subscription. Those that fail again stay pending for the next reconnection.
+    async fn resend_pending_acks(&mut self) {
+        for (message_id, cumulative) in std::mem::take(&mut self.pending_acks) {
+            match self
+                .connection
+                .sender()
+                .send_ack(self.id, vec![message_id.clone()], cumulative)
+                .await
+            {
+                Ok(()) => {
+                    self.unacked_messages.remove(&message_id);
+                }
+                Err(e) => {
+                    error!("could not re-send ack {:?}: {:?}", message_id, e);
+                    self.pending_acks.push((message_id, cumulative));
+                }
+            }
+        }
+    }
+
+    /// Reconnects; on failure, the error is delivered to the application (which would
+    /// otherwise only see the end of the stream) before the engine stops.
+    async fn reconnect_or_report(&mut self) -> Result<(), Error> {
+        match self.reconnect().await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.report(e).await),
+        }
+    }
+
+    /// Sends the error to the consumer, like `handle_message_opt` does.
+    async fn report(&mut self, error: Error) -> Error {
+        error!("consumer {} stopping: {}", self.debug_format(), error);
+        let description = error.to_string();
+        if let Err(e) = self.tx.send(Err(error)).await {
+            error!(
+                "cannot send an error from the consumer engine to the consumer({}): {:?}",
+                self.id, e
+            );
+        }
+        Error::Custom(description)
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn reconnect(&mut self) -> Result<(), Error> {
+        self.reconnect_requested = false;
         debug!("reconnecting consumer for topic: {}", self.topic);
 
         // send CloseConsumer to server
@@ -638,7 +703,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
         let broker_address = self.client.lookup_topic(&self.topic).await?;
 
-        let messages = retry_subscribe_consumer(
+        let messages = retry_subscribe_consumer_without_flow(
             &self.client,
             &mut self.connection,
             broker_address,
@@ -648,12 +713,15 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             self.id,
             &self.name,
             &self.options,
-            self.batch_size,
         )
         .await?;
 
-        self.remaining_messages = self.batch_size as i64;
         self.messages_rx = Some(messages);
+        // the broker sends nothing before the flow: re-send the acks first, so that it already
+        // has them when it starts dispatching
+        self.resend_pending_acks().await;
+        send_initial_flow(&self.connection, &self.topic, self.id, self.batch_size).await?;
+        self.remaining_messages = self.batch_size as i64;
 
         Ok(())
     }
