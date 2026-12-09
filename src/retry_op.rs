@@ -75,7 +75,54 @@ pub async fn handle_retry_error<Exe: Executor>(
     Ok(())
 }
 
+/// Subscribes the consumer and asks the broker for the first `batch_size` messages.
 pub async fn retry_subscribe_consumer<Exe: Executor>(
+    client: &Pulsar<Exe>,
+    connection: &mut Arc<Connection<Exe>>,
+    addr: BrokerAddress,
+    topic: &str,
+    subscription: &str,
+    sub_type: SubType,
+    consumer_id: u64,
+    consumer_name: &Option<String>,
+    options: &ConsumerOptions,
+    batch_size: u32,
+) -> Result<UnboundedReceiver<Message>, Error> {
+    let messages = retry_subscribe_consumer_without_flow(
+        client,
+        connection,
+        addr,
+        topic,
+        subscription,
+        sub_type,
+        consumer_id,
+        consumer_name,
+        options,
+    )
+    .await?;
+    send_initial_flow(connection, topic, consumer_id, batch_size).await?;
+    Ok(messages)
+}
+
+pub async fn send_initial_flow<Exe: Executor>(
+    connection: &Connection<Exe>,
+    topic: &str,
+    consumer_id: u64,
+    batch_size: u32,
+) -> Result<(), Error> {
+    connection
+        .sender()
+        .send_flow(consumer_id, batch_size)
+        .await
+        .map_err(|err| {
+            error!("TopicConsumer::send_flow({topic}) error: {err:?}");
+            Error::Consumer(ConsumerError::Connection(err))
+        })
+}
+
+/// Subscribes the consumer without asking for messages: the broker sends none until a flow
+/// is sent, which lets the caller do work (re-sending acks) before that.
+pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
     client: &Pulsar<Exe>,
     connection: &mut Arc<Connection<Exe>>,
     mut addr: BrokerAddress,
@@ -85,7 +132,6 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
     consumer_id: u64,
     consumer_name: &Option<String>,
     options: &ConsumerOptions,
-    batch_size: u32,
 ) -> Result<UnboundedReceiver<Message>, Error> {
     *connection = client.manager.get_connection(&addr).await?;
     let (resolver, messages) = mpsc::unbounded();
@@ -136,15 +182,6 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
         }
         current_retries += 1;
     }
-    connection
-        .sender()
-        .send_flow(consumer_id, batch_size)
-        .await
-        .map_err(|err| {
-            error!("TopicConsumer::send_flow({topic}) error: {err:?}");
-            Error::Consumer(ConsumerError::Connection(err))
-        })?;
-
     Ok(messages)
 }
 

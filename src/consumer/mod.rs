@@ -508,6 +508,314 @@ mod tests {
     pub static MULTI_LOGGER: crate::tests::SimpleLogger = crate::tests::SimpleLogger {
         tag: "multi_consumer",
     };
+    const RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+    /// Receives messages until `expected` arrives, acking the copies of `duplicate` met on the
+    /// way: Pulsar is at-least-once, a message can be redelivered by the reconnection and by the
+    /// nack.
+    async fn recv_expected_skipping(
+        consumer: &mut Consumer<TestData, TokioExecutor>,
+        expected: &TestData,
+        duplicate: &TestData,
+    ) {
+        let deadline = tokio::time::Instant::now() + RECOVERY_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = recv_within(consumer, left).await.unwrap();
+            let data = msg.deserialize().unwrap();
+            if &data == expected {
+                return;
+            }
+            assert_eq!(&data, duplicate, "unexpected message");
+            consumer.ack(&msg).await.unwrap();
+        }
+    }
+
+    /// Makes the writer of the connection of the consumer fail, as a failed write would: further
+    /// sends fail. The connection error is left for the engines sharing the connection to take.
+    async fn kill_writer(consumer: &mut Consumer<TestData, TokioExecutor>) {
+        let InnerConsumer::Single(single) = &mut consumer.inner else {
+            panic!("expected a single topic consumer");
+        };
+        single
+            .connection()
+            .await
+            .unwrap()
+            .sender()
+            .simulate_writer_failure();
+    }
+
+    async fn consumer_with(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        subscription: &str,
+        sub_type: SubType,
+    ) -> Consumer<TestData, TokioExecutor> {
+        client
+            .consumer()
+            .with_topic(topic)
+            .with_subscription(subscription)
+            .with_subscription_type(sub_type)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    fn test_data(topic: &str, msg: u32) -> TestData {
+        TestData {
+            topic: topic.to_owned(),
+            msg,
+        }
+    }
+
+    /// Two consumers and a producer share one connection whose writer dies. One engine takes the
+    /// connection error, the other consumer nacks right away: no engine dies or loops on the dead
+    /// connection, the nacked message is redelivered and both streams keep working.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn nack_redelivered_with_consumers_sharing_a_dead_connection() {
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        let addr = "pulsar://127.0.0.1:6650";
+        let suffix = rand::random::<u16>();
+        let topic_a = format!("nack_shared_a_{suffix}");
+        let topic_b = format!("nack_shared_b_{suffix}");
+
+        let client: Pulsar<_> = Pulsar::builder(addr, TokioExecutor).build().await.unwrap();
+        let mut consumer_a = consumer_with(&client, &topic_a, "sub_a", SubType::Shared).await;
+        let mut consumer_b = consumer_with(&client, &topic_b, "sub_b", SubType::Shared).await;
+        // a producer on the same client keeps the connection (and its socket) alive
+        let mut producer = client
+            .producer()
+            .with_topic(&topic_a)
+            .build()
+            .await
+            .unwrap();
+
+        let data_a = test_data("a", 1);
+        let data_b = test_data("b", 1);
+        producer
+            .send_non_blocking(&data_a)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        client.send(&topic_b, &data_b).await.unwrap().await.unwrap();
+
+        let msg_a = recv_within(&mut consumer_a, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        let msg_b = recv_within(&mut consumer_b, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(data_a, msg_a.deserialize().unwrap());
+        assert_eq!(data_b, msg_b.deserialize().unwrap());
+
+        consumer_a.ack(&msg_a).await.unwrap();
+        kill_writer(&mut consumer_a).await;
+        consumer_b.nack(&msg_b).await.unwrap();
+
+        let redelivered = recv_within(&mut consumer_b, RECOVERY_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(data_b, redelivered.deserialize().unwrap());
+        consumer_b.ack(&redelivered).await.unwrap();
+
+        // both streams still work
+        let other_client: Pulsar<_> = Pulsar::builder(addr, TokioExecutor).build().await.unwrap();
+        let data_a2 = test_data("a", 2);
+        let data_b2 = test_data("b", 2);
+        other_client
+            .send(&topic_a, &data_a2)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        other_client
+            .send(&topic_b, &data_b2)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let msg = recv_within(&mut consumer_a, RECOVERY_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(data_a2, msg.deserialize().unwrap());
+        // the reconnection of engine b and the nack can both redeliver `data_b`
+        recv_expected_skipping(&mut consumer_b, &data_b2, &data_b).await;
+    }
+
+    /// An ack sent after the connection died is not lost: once the consumer reconnected, the
+    /// broker has no message left pending on the subscription (a duplicate delivery to the
+    /// consumer would be fine, but the test does not read the stream, so it never acks one).
+    #[tokio::test]
+    #[cfg(feature = "admin-api")]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn ack_after_connection_died_is_not_lost() {
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        let addr = "pulsar://127.0.0.1:6650";
+        let topic = format!("ack_failed_send_{}", rand::random::<u16>());
+        let subscription = "ack_failed_send";
+
+        let client: Pulsar<_> = Pulsar::builder(addr, TokioExecutor).build().await.unwrap();
+        let mut consumer = consumer_with(&client, &topic, subscription, SubType::Shared).await;
+        let data = test_data("ack", 1);
+        client.send(&topic, &data).await.unwrap().await.unwrap();
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(data, msg.deserialize().unwrap());
+
+        kill_writer(&mut consumer).await;
+        consumer.ack(&msg).await.unwrap();
+
+        let stats_url =
+            format!("http://127.0.0.1:8080/admin/v2/persistent/public/default/{topic}/stats");
+        let start = std::time::Instant::now();
+        loop {
+            let stats: serde_json::Value = reqwest::get(&stats_url)
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let backlog = stats["subscriptions"][subscription]["msgBacklog"].as_i64();
+            if backlog == Some(0) {
+                break;
+            }
+            assert!(
+                start.elapsed() < RECOVERY_TIMEOUT,
+                "the broker still has the message pending: {stats}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// With an Exclusive subscription, the reconnection must not be stuck on `ConsumerBusy`
+    /// because the old consumer stays attached to the broker through the connection that a
+    /// producer of the same client keeps open: the dead connection is closed.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn exclusive_consumer_resubscribes_without_consumer_busy() {
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        let addr = "pulsar://127.0.0.1:6650";
+        let topic = format!("nack_exclusive_{}", rand::random::<u16>());
+
+        let client: Pulsar<_> = Pulsar::builder(addr, TokioExecutor).build().await.unwrap();
+        let mut consumer = consumer_with(&client, &topic, "exclusive", SubType::Exclusive).await;
+        let data = test_data("exclusive", 1);
+        // same client: the producer keeps the consumer's connection open
+        let mut producer = client.producer().with_topic(&topic).build().await.unwrap();
+        producer
+            .send_non_blocking(&data)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(data, msg.deserialize().unwrap());
+
+        let InnerConsumer::Single(single) = &mut consumer.inner else {
+            panic!("expected a single topic consumer");
+        };
+        let old_connection = single.connection().await.unwrap();
+        kill_writer(&mut consumer).await;
+        consumer.nack(&msg).await.unwrap();
+
+        // the broker holds the new subscription for about 5 s while the old consumer is attached,
+        // so the timeout is only generous to avoid hanging; what matters is that the dead
+        // connection (and its socket) was closed, which is what releases the old consumer
+        let redelivered = recv_within(&mut consumer, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(data, redelivered.deserialize().unwrap());
+        assert!(
+            old_connection.sender().is_shut_down(),
+            "the dead connection was left open, the old consumer stays attached to the broker"
+        );
+    }
+
+    /// When the broker closes the consumer and the reconnection fails (the topic was deleted and
+    /// its namespace does not auto-create topics), the application gets the error from `next()`
+    /// and then the end of the stream, not a stream that stays silent.
+    #[tokio::test]
+    #[cfg(feature = "admin-api")]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn failed_reconnection_is_reported_then_the_stream_ends() {
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        let addr = "pulsar://127.0.0.1:6650";
+        let suffix = rand::random::<u16>();
+        let namespace = format!("public/no_autocreate_{suffix}");
+        let topic = format!("persistent://{namespace}/reconnect_fails");
+        let admin = "http://127.0.0.1:8080/admin/v2";
+        let http = reqwest::Client::new();
+
+        let ok = |res: reqwest::Response| {
+            assert!(res.status().is_success(), "admin call failed: {res:?}");
+        };
+        ok(http
+            .put(format!("{admin}/namespaces/{namespace}"))
+            .send()
+            .await
+            .unwrap());
+        ok(http
+            .post(format!("{admin}/namespaces/{namespace}/autoTopicCreation"))
+            .json(&serde_json::json!({"allowAutoTopicCreation": false}))
+            .send()
+            .await
+            .unwrap());
+        ok(http
+            .put(format!("{admin}/persistent/{}/reconnect_fails", namespace))
+            .send()
+            .await
+            .unwrap());
+
+        let client: Pulsar<_> = Pulsar::builder(addr, TokioExecutor).build().await.unwrap();
+        let mut consumer = consumer_with(&client, &topic, "reconnect_fails", SubType::Shared).await;
+
+        ok(http
+            .delete(format!(
+                "{admin}/persistent/{}/reconnect_fails?force=true",
+                namespace
+            ))
+            .send()
+            .await
+            .unwrap());
+
+        let res = tokio::time::timeout(RECOVERY_TIMEOUT, consumer.next())
+            .await
+            .expect("no error reported by next()");
+        assert!(
+            matches!(res, Some(Err(_))),
+            "expected an error, got {res:?}"
+        );
+        let res = tokio::time::timeout(RECOVERY_TIMEOUT, consumer.next())
+            .await
+            .expect("the stream did not end after the error");
+        assert!(res.is_none(), "expected the end of the stream, got {res:?}");
+    }
+
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
