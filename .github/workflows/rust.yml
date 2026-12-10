@@ -56,6 +56,8 @@ jobs:
             -e PULSAR_PREFIX_brokerServicePort=6650 \
             -e PULSAR_PREFIX_webServicePort=8080 \
             -e PULSAR_PREFIX_topicLevelPoliciesEnabled=true \
+            -e PULSAR_PREFIX_brokerEntryMetadataInterceptors=org.apache.pulsar.common.intercept.AppendIndexMetadataInterceptor \
+            -e PULSAR_PREFIX_exposingBrokerEntryMetadataToClientEnabled=true \
             apachepulsar/pulsar:${{ matrix.pulsar-version }} \
             bin/pulsar standalone
 
