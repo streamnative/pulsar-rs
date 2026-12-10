@@ -305,6 +305,53 @@ mod tests {
         assert!(seek_message.len() <= message_count / 2);
     }
 
+    /// Needs a broker with `AppendIndexMetadataInterceptor` and
+    /// `exposingBrokerEntryMetadataToClientEnabled=true`, as CI configures.
+    #[tokio::test]
+    async fn reader_reports_broker_index() {
+        let addr = "pulsar://127.0.0.1:6650";
+        let topic = format!("test_reader_index_{}", rand::random::<u16>());
+        let client: Pulsar<_> = Pulsar::builder(addr, TokioExecutor).build().await.unwrap();
+        let message = TestData {
+            data: "test_reader_index".to_string(),
+        };
+
+        let mut batching = client
+            .producer()
+            .with_topic(&topic)
+            .with_options(producer::ProducerOptions {
+                batch_size: Some(3),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let receipts = batching
+            .send_all([&message, &message, &message])
+            .await
+            .unwrap();
+        for receipt in receipts {
+            receipt.await.unwrap();
+        }
+        for _ in 0..2 {
+            client.send(&topic, &message).await.unwrap().await.unwrap();
+        }
+
+        let mut reader: Reader<TestData, _> = client
+            .reader()
+            .with_topic(&topic)
+            .with_options(
+                ConsumerOptions::default().with_initial_position(InitialPosition::Earliest),
+            )
+            .into_reader()
+            .await
+            .unwrap();
+        let messages = reader_messages(&mut reader, 5, 5000).await;
+        let indexes: Vec<_> = messages.iter().map(|message| message.index()).collect();
+        assert_eq!(indexes, [0, 1, 2, 3, 4].map(Some));
+        assert_eq!(messages[0].message_id.batch_size, Some(3));
+    }
+
     async fn reader_messages(
         reader: &mut Reader<TestData, impl Executor>,
         max_num_messages: usize,

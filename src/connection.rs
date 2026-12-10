@@ -1598,7 +1598,11 @@ pub(crate) mod messages {
                     auth_data,
                     proxy_to_broker_url,
                     client_version: proto::client_version(),
-                    protocol_version: Some(12),
+                    protocol_version: Some(18),
+                    feature_flags: Some(proto::FeatureFlags {
+                        supports_broker_entry_metadata: Some(true),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1750,6 +1754,7 @@ pub(crate) mod messages {
                     ..Default::default()
                 },
                 data: message.payload,
+                broker_entry_metadata: None,
             }),
         }
     }

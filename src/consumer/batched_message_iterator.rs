@@ -1,6 +1,10 @@
 use crate::{
     error::ConnectionError,
-    message::{parse_batched_message, proto::MessageIdData, BatchedMessage, Metadata},
+    message::{
+        parse_batched_message,
+        proto::{BrokerEntryMetadata, MessageIdData},
+        BatchedMessage, Metadata,
+    },
     Payload,
 };
 
@@ -8,6 +12,7 @@ pub struct BatchedMessageIterator {
     messages: std::vec::IntoIter<BatchedMessage>,
     message_id: MessageIdData,
     metadata: Metadata,
+    broker_entry_metadata: Option<BrokerEntryMetadata>,
     total_messages: u32,
     current_index: u32,
 }
@@ -26,6 +31,7 @@ impl BatchedMessageIterator {
             message_id,
             total_messages,
             metadata: payload.metadata,
+            broker_entry_metadata: payload.broker_entry_metadata,
             current_index: 0,
         })
     }
@@ -60,6 +66,7 @@ impl Iterator for BatchedMessageIterator {
             let payload = Payload {
                 metadata,
                 data: batched_message.payload,
+                broker_entry_metadata: self.broker_entry_metadata,
             };
 
             Some((id, payload))
@@ -114,6 +121,7 @@ mod tests {
                 ..Default::default()
             },
             data,
+            broker_entry_metadata: None,
         };
 
         let expanded: Vec<_> = BatchedMessageIterator::new(
