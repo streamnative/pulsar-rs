@@ -960,6 +960,32 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     }
 }
 
+/// Choose the error to return when every address of a multi-address host has failed.
+///
+/// A non-retryable error from any address (an authentication failure, for example) outranks a
+/// retryable one from another address. Returning the retryable error makes `ConnectionManager`
+/// retry a rejected credential with backoff until the caller times out, so a bad token looks
+/// like a transient outage whenever the host name resolves to more than one address.
+fn connect_error(errors: Vec<ConnectionError>) -> ConnectionError {
+    let (fatal, retryable): (Vec<_>, Vec<_>) =
+        errors.into_iter().partition(|e| !e.establish_retryable());
+
+    if !fatal.is_empty() {
+        error!("connection error, not retryable: {:?}", fatal);
+        return fatal.into_iter().next().unwrap();
+    }
+
+    match retryable.into_iter().next() {
+        Some(e) => {
+            warn!("retry establish connection on: {:?}", e);
+            e
+        }
+        None => ConnectionError::Io(std::io::Error::other(
+            "fatal error when connecting to the Pulsar server",
+        )),
+    }
+}
+
 pub struct Connection<Exe: Executor> {
     id: Uuid,
     url: Url,
@@ -1061,25 +1087,7 @@ impl<Exe: Executor> Connection<Exe> {
             return Ok(Connection { id, url, sender });
         }
 
-        let mut fatal_errors = vec![];
-        let mut retryable_errors = vec![];
-        for e in errors.into_iter() {
-            if e.establish_retryable() {
-                retryable_errors.push(e);
-            } else {
-                fatal_errors.push(e);
-            }
-        }
-
-        if retryable_errors.is_empty() {
-            error!("connection error, not retryable: {:?}", fatal_errors);
-            Err(ConnectionError::Io(std::io::Error::other(
-                "fatal error when connecting to the Pulsar server",
-            )))
-        } else {
-            warn!("retry establish connection on: {:?}", retryable_errors);
-            Err(retryable_errors.into_iter().next().unwrap())
-        }
+        Err(connect_error(errors))
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -2296,5 +2304,62 @@ mod tests {
             }
             _ => panic!("Unexpected message"),
         };
+    }
+}
+
+#[cfg(test)]
+mod connect_error_tests {
+    use std::io;
+
+    use super::connect_error;
+    use crate::error::{AuthenticationError, ConnectionError};
+
+    fn refused() -> ConnectionError {
+        ConnectionError::Io(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+    }
+
+    fn timed_out() -> ConnectionError {
+        ConnectionError::Io(io::Error::new(io::ErrorKind::TimedOut, "timed out"))
+    }
+
+    fn rejected_token() -> ConnectionError {
+        ConnectionError::Authentication(AuthenticationError::Custom("invalid token".to_string()))
+    }
+
+    #[test]
+    fn a_fatal_error_outranks_a_retryable_one() {
+        for errors in [
+            vec![refused(), rejected_token()],
+            vec![rejected_token(), refused()],
+            vec![timed_out(), refused(), rejected_token()],
+        ] {
+            let err = connect_error(errors);
+            assert!(
+                matches!(err, ConnectionError::Authentication(_)),
+                "got {err:?}"
+            );
+            assert!(!err.establish_retryable());
+        }
+    }
+
+    #[test]
+    fn a_retryable_error_is_kept_when_no_fatal_one_exists() {
+        let err = connect_error(vec![timed_out(), refused()]);
+        assert!(err.establish_retryable(), "got {err:?}");
+    }
+
+    #[test]
+    fn a_lone_fatal_error_is_returned_as_it_is() {
+        let err = connect_error(vec![rejected_token()]);
+        assert!(
+            matches!(err, ConnectionError::Authentication(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_still_gives_a_fatal_error() {
+        let err = connect_error(vec![]);
+        assert!(!err.establish_retryable(), "got {err:?}");
     }
 }
