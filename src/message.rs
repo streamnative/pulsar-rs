@@ -14,7 +14,11 @@ use self::proto::*;
 pub use self::proto::{BaseCommand, MessageMetadata as Metadata};
 use crate::{connection::RequestKey, error::ConnectionError};
 
-const CRC_CASTAGNOLI: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
+/// CRC-32C of a payload frame's metadata size, metadata and payload, computed in place.
+fn payload_checksum(metadata_size: u32, metadata: &[u8], payload: &[u8]) -> u32 {
+    let crc = crc32c::crc32c(&metadata_size.to_be_bytes());
+    crc32c::crc32c_append(crc32c::crc32c_append(crc, metadata), payload)
+}
 
 /// Pulsar binary message
 ///
@@ -274,7 +278,7 @@ impl tokio_util::codec::Encoder<Message> for Codec {
             payload.metadata.encode(&mut buf)?;
             buf.put(&payload.data[..]);
 
-            let crc = CRC_CASTAGNOLI.checksum(&buf[metadata_offset..]);
+            let crc = crc32c::crc32c(&buf[metadata_offset..]);
             let mut crc_buf: &mut [u8] = &mut buf[crc_offset..metadata_offset];
             crc_buf.put_u32(crc);
         }
@@ -325,13 +329,11 @@ impl tokio_util::codec::Decoder for Codec {
 
                         let metadata = Metadata::decode(payload_frame.metadata)?;
 
-                        //computing crc from metadata using the CRC_CASTAGNOLI checksum
-                        let mut reconstructed_crc_data = Vec::new();
-                        reconstructed_crc_data.put_u32(payload_frame.metadata_size);
-                        reconstructed_crc_data.extend_from_slice(payload_frame.metadata);
-                        reconstructed_crc_data.extend_from_slice(buf);
-
-                        let computed_crc_32 = CRC_CASTAGNOLI.checksum(&reconstructed_crc_data);
+                        let computed_crc_32 = payload_checksum(
+                            payload_frame.metadata_size,
+                            payload_frame.metadata,
+                            buf,
+                        );
 
                         let checksum32 = payload_frame.checksum;
                         if checksum32 == computed_crc_32 {
@@ -401,7 +403,7 @@ impl asynchronous_codec::Encoder for Codec {
             payload.metadata.encode(&mut buf)?;
             buf.put(&payload.data[..]);
 
-            let crc = CRC_CASTAGNOLI.checksum(&buf[metadata_offset..]);
+            let crc = crc32c::crc32c(&buf[metadata_offset..]);
             let mut crc_buf: &mut [u8] = &mut buf[crc_offset..metadata_offset];
             crc_buf.put_u32(crc);
         }
@@ -452,13 +454,11 @@ impl asynchronous_codec::Decoder for Codec {
 
                         let metadata = Metadata::decode(payload_frame.metadata)?;
 
-                        //computing crc from metadata using the CRC_CASTAGNOLI checksum
-                        let mut reconstructed_crc_data = Vec::new();
-                        reconstructed_crc_data.put_u32(payload_frame.metadata_size);
-                        reconstructed_crc_data.extend_from_slice(payload_frame.metadata);
-                        reconstructed_crc_data.extend_from_slice(buf);
-
-                        let computed_crc_32 = CRC_CASTAGNOLI.checksum(&reconstructed_crc_data);
+                        let computed_crc_32 = payload_checksum(
+                            payload_frame.metadata_size,
+                            payload_frame.metadata,
+                            buf,
+                        );
 
                         let checksum32 = payload_frame.checksum;
                         if checksum32 == computed_crc_32 {
@@ -694,15 +694,20 @@ mod tests {
         assert_eq!(&output, input);
     }
 
+    /// A `Send` command with a payload, checksum `0x428354B5` at `PAYLOAD_CHECKSUM_OFFSET`.
+    const PAYLOAD_FRAME: &[u8] = &[
+        0x00, 0x00, 0x00, 0x3D, 0x00, 0x00, 0x00, 0x08, 0x08, 0x06, 0x32, 0x04, 0x08, 0x00, 0x10,
+        0x08, 0x0E, 0x01, 0x42, 0x83, 0x54, 0xB5, 0x00, 0x00, 0x00, 0x19, 0x0A, 0x0E, 0x73, 0x74,
+        0x61, 0x6E, 0x64, 0x61, 0x6C, 0x6F, 0x6E, 0x65, 0x2D, 0x30, 0x2D, 0x33, 0x10, 0x08, 0x18,
+        0xBE, 0xC0, 0xFC, 0x84, 0xD2, 0x2C, 0x68, 0x65, 0x6C, 0x6C, 0x6F, 0x2D, 0x70, 0x75, 0x6C,
+        0x73, 0x61, 0x72, 0x2D, 0x38,
+    ];
+    /// The checksum covers everything after it: metadata size, metadata and payload.
+    const PAYLOAD_CHECKSUM_OFFSET: usize = 18;
+
     #[test]
     fn parse_payload_command() {
-        let input: &[u8] = &[
-            0x00, 0x00, 0x00, 0x3D, 0x00, 0x00, 0x00, 0x08, 0x08, 0x06, 0x32, 0x04, 0x08, 0x00,
-            0x10, 0x08, 0x0E, 0x01, 0x42, 0x83, 0x54, 0xB5, 0x00, 0x00, 0x00, 0x19, 0x0A, 0x0E,
-            0x73, 0x74, 0x61, 0x6E, 0x64, 0x61, 0x6C, 0x6F, 0x6E, 0x65, 0x2D, 0x30, 0x2D, 0x33,
-            0x10, 0x08, 0x18, 0xBE, 0xC0, 0xFC, 0x84, 0xD2, 0x2C, 0x68, 0x65, 0x6C, 0x6C, 0x6F,
-            0x2D, 0x70, 0x75, 0x6C, 0x73, 0x61, 0x72, 0x2D, 0x38,
-        ];
+        let input = PAYLOAD_FRAME;
 
         let message = Codec.decode(&mut input.into()).unwrap().unwrap();
         {
@@ -721,5 +726,16 @@ mod tests {
         let mut output = BytesMut::with_capacity(65);
         Codec.encode(message, &mut output).unwrap();
         assert_eq!(&output, input);
+    }
+
+    #[test]
+    fn rejects_a_corrupted_payload_frame() {
+        for at in PAYLOAD_CHECKSUM_OFFSET..PAYLOAD_FRAME.len() {
+            let mut frame = BytesMut::from(PAYLOAD_FRAME);
+            frame[at] ^= 0x01;
+            Codec
+                .decode(&mut frame)
+                .expect_err(&format!("accepted a frame with byte {at} flipped"));
+        }
     }
 }
