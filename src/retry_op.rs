@@ -9,6 +9,9 @@ use crate::{
     proto, BrokerAddress, ConsumerOptions, Error, Executor, ProducerOptions, Pulsar, SubType,
 };
 
+/// Waits `retry_delay` after a retryable error, then looks the topic up again. Fails with the
+/// error if it is not retryable, if the retries are exhausted, or once `keep_retrying` returns
+/// false.
 pub async fn handle_retry_error<Exe: Executor>(
     client: &Pulsar<Exe>,
     connection: &mut Arc<Connection<Exe>>,
@@ -17,6 +20,7 @@ pub async fn handle_retry_error<Exe: Executor>(
     operation_name: &str,
     current_retries: u32,
     err: ConnectionError,
+    keep_retrying: impl Fn() -> bool,
 ) -> Result<(), Error> {
     let operation_retry_options = &client.operation_retry_options;
     let (kind, text) = match err {
@@ -56,6 +60,10 @@ pub async fn handle_retry_error<Exe: Executor>(
             return Err(err.into());
         }
     };
+    if !keep_retrying() {
+        debug!("{operation_name}({topic}) answered {kind}{text}, not retrying");
+        return Err(err.into());
+    }
     if !(operation_retry_options.allow_retry(current_retries)) {
         error!("{operation_name}({topic}) answered {kind}{text}, reached max retries");
         return Err(err.into());
@@ -69,8 +77,15 @@ pub async fn handle_retry_error<Exe: Executor>(
         .executor
         .delay(operation_retry_options.retry_delay)
         .await;
+    if !keep_retrying() {
+        debug!("{operation_name}({topic}) answered {kind}{text}, not retrying");
+        return Err(err.into());
+    }
 
-    *addr = client.lookup_topic(topic).await?;
+    *addr = client
+        .service_discovery
+        .lookup_topic_while(topic, keep_retrying)
+        .await?;
     *connection = client.manager.get_connection(addr).await?;
     Ok(())
 }
@@ -176,6 +191,7 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
                     "TopicConsumer::subscribe",
                     current_retries,
                     err,
+                    || true,
                 )
                 .await?
             }
@@ -193,6 +209,7 @@ pub async fn retry_create_producer<Exe: Executor>(
     producer_id: u64,
     producer_name: Option<String>,
     options: &ProducerOptions,
+    keep_retrying: impl Fn() -> bool,
 ) -> Result<(String, Option<Vec<u8>>), Error> {
     *connection = client.manager.get_connection(&addr).await?;
     let mut current_retries = 0u32;
@@ -273,6 +290,7 @@ pub async fn retry_create_producer<Exe: Executor>(
                     "TopicProducer::create",
                     current_retries,
                     err,
+                    &keep_retrying,
                 )
                 .await?
             }
