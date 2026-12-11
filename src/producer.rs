@@ -619,6 +619,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
             producer_id,
             name,
             &options,
+            || true,
         )
         .await?;
         let connection = Arc::new(ProducerConnection {
@@ -1151,25 +1152,38 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                 self.name, self.id, self.topic, e
             );
         }
-        let broker_address = self.client.lookup_topic(&self.topic).await?;
-        let (_producer_name, schema_version) = retry_create_producer(
+        // the lookup and the creation retry for as long as the broker is not ready: stop on close,
+        // so that a dropped producer does not keep the client and its connections alive
+        let is_open = || !self.pending.lock().unwrap().closed;
+        let broker_address = self
+            .client
+            .service_discovery
+            .lookup_topic_while(&self.topic, is_open)
+            .await;
+        if !is_open() {
+            return Err(ProducerError::Closed.into());
+        }
+        let created = retry_create_producer(
             &self.client,
             &mut state.connection,
-            broker_address,
+            broker_address?,
             &self.topic,
             self.id,
             Some(self.name.clone()),
             &self.options,
+            is_open,
         )
-        .await?;
-        // for future messages, the pending ones keep the schema version they were sent with
-        state.schema_version = schema_version;
-        let closed = self.pending.lock().unwrap().closed;
-        if closed {
-            // closed meanwhile: do not leave the producer open on the broker
-            let _ = state.connection.sender().close_producer(self.id).await;
+        .await;
+        if !is_open() {
+            if created.is_ok() {
+                // closed meanwhile: do not leave the producer open on the broker
+                let _ = state.connection.sender().close_producer(self.id).await;
+            }
             return Err(ProducerError::Closed.into());
         }
+        let (_producer_name, schema_version) = created?;
+        // for future messages, the pending ones keep the schema version they were sent with
+        state.schema_version = schema_version;
         state.ready = true;
         Ok(())
     }
@@ -2222,6 +2236,234 @@ mod tests {
         })
         .await
         .expect("the send after the exclusive producer closed timed out");
+    }
+
+    /// Which request the broker refuses with `ServiceNotReady` once it closed the producer.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Refused {
+        Lookup,
+        CreateProducer,
+    }
+
+    /// A broker that closes the producer on its first send, then refuses every lookup or every
+    /// producer creation with `ServiceNotReady`. Counts the refusals and the open connections.
+    struct NotReadyAfterClose {
+        refuses: Refused,
+        closed: std::sync::atomic::AtomicBool,
+        refusals: std::sync::atomic::AtomicUsize,
+        connections: std::sync::atomic::AtomicUsize,
+    }
+
+    impl NotReadyAfterClose {
+        fn new(refuses: Refused) -> Arc<Self> {
+            Arc::new(NotReadyAfterClose {
+                refuses,
+                closed: Default::default(),
+                refusals: Default::default(),
+                connections: Default::default(),
+            })
+        }
+
+        /// Whether to refuse a request of this kind, counting the refusal.
+        fn refuse(&self, kind: Refused) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            let refuse = self.closed.load(SeqCst) && self.refuses == kind;
+            if refuse {
+                self.refusals.fetch_add(1, SeqCst);
+            }
+            refuse
+        }
+
+        async fn serve(self: Arc<Self>, stream: tokio::net::TcpStream, url: String) {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            use futures::{SinkExt, StreamExt};
+            use proto::{base_command::Type, command_lookup_topic_response::LookupType, *};
+
+            use crate::{
+                connection::messages,
+                message::{Codec, Message},
+            };
+
+            let reply = |command| Message {
+                command,
+                payload: None,
+            };
+            self.connections.fetch_add(1, SeqCst);
+            let mut framed = tokio_util::codec::Framed::new(stream, Codec);
+            while let Some(Ok(request)) = framed.next().await {
+                let reply = match request.command {
+                    BaseCommand {
+                        connect: Some(_), ..
+                    } => reply(BaseCommand {
+                        r#type: Type::Connected as i32,
+                        connected: Some(CommandConnected {
+                            protocol_version: Some(21),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    BaseCommand {
+                        partition_metadata: Some(r),
+                        ..
+                    } => reply(BaseCommand {
+                        r#type: Type::PartitionedMetadataResponse as i32,
+                        partition_metadata_response: Some(
+                            CommandPartitionedTopicMetadataResponse {
+                                request_id: r.request_id,
+                                partitions: Some(0),
+                                response: Some(0),
+                                ..Default::default()
+                            },
+                        ),
+                        ..Default::default()
+                    }),
+                    BaseCommand {
+                        lookup_topic: Some(r),
+                        ..
+                    } => {
+                        let response = if self.refuse(Refused::Lookup) {
+                            CommandLookupTopicResponse {
+                                request_id: r.request_id,
+                                response: Some(LookupType::Failed as i32),
+                                error: Some(ServerError::ServiceNotReady as i32),
+                                ..Default::default()
+                            }
+                        } else {
+                            CommandLookupTopicResponse {
+                                request_id: r.request_id,
+                                response: Some(LookupType::Connect as i32),
+                                broker_service_url: Some(url.clone()),
+                                authoritative: Some(true),
+                                ..Default::default()
+                            }
+                        };
+                        reply(BaseCommand {
+                            r#type: Type::LookupResponse as i32,
+                            lookup_topic_response: Some(response),
+                            ..Default::default()
+                        })
+                    }
+                    BaseCommand {
+                        producer: Some(r), ..
+                    } if self.refuse(Refused::CreateProducer) => reply(BaseCommand {
+                        r#type: Type::Error as i32,
+                        error: Some(CommandError {
+                            request_id: r.request_id,
+                            error: ServerError::ServiceNotReady as i32,
+                            message: "not ready".to_owned(),
+                        }),
+                        ..Default::default()
+                    }),
+                    BaseCommand {
+                        producer: Some(r), ..
+                    } => reply(BaseCommand {
+                        r#type: Type::ProducerSuccess as i32,
+                        producer_success: Some(CommandProducerSuccess {
+                            request_id: r.request_id,
+                            producer_name: "producer".to_owned(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    BaseCommand { send: Some(r), .. } => {
+                        self.closed.store(true, SeqCst);
+                        // the broker sends request_id -1 when it closes a producer
+                        messages::close_producer(r.producer_id, u64::MAX)
+                    }
+                    BaseCommand {
+                        close_producer: Some(r),
+                        ..
+                    } => reply(BaseCommand {
+                        r#type: Type::Success as i32,
+                        success: Some(CommandSuccess {
+                            request_id: r.request_id,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    BaseCommand { ping: Some(_), .. } => messages::pong(),
+                    _ => continue,
+                };
+                if framed.send(reply).await.is_err() {
+                    break;
+                }
+            }
+            self.connections.fetch_sub(1, SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_producer_stops_recovering_while_the_broker_is_not_ready() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        use crate::OperationRetryOptions;
+
+        for refuses in [Refused::Lookup, Refused::CreateProducer] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("pulsar://{}", listener.local_addr().unwrap());
+            let broker = NotReadyAfterClose::new(refuses);
+            let accepting = broker.clone();
+            let accepted_url = url.clone();
+            let accept = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(accepting.clone().serve(stream, accepted_url.clone()));
+                }
+            });
+
+            let retry_delay = Duration::from_millis(50);
+            let pulsar: Pulsar<_> = Pulsar::builder(url, TokioExecutor)
+                .with_operation_retry_options(OperationRetryOptions {
+                    operation_timeout: Duration::from_millis(500),
+                    retry_delay,
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap();
+            let mut producer = pulsar
+                .producer()
+                .with_topic("persistent://public/default/not-ready")
+                .build()
+                .await
+                .unwrap();
+            let sent = async { producer.send_non_blocking(vec![1u8]).await?.await };
+            let error = tokio::time::timeout(Duration::from_secs(5), sent)
+                .await
+                .expect("the send outlived its operation timeout")
+                .expect_err("the send succeeded although the broker closed the producer");
+            assert!(
+                matches!(
+                    &error,
+                    Error::Producer(ProducerError::Connection(ConnectionError::Io(e)))
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                ),
+                "{refuses:?}: {error:?}"
+            );
+            assert!(
+                broker.refusals.load(SeqCst) >= 2,
+                "{refuses:?}: the producer did not retry before the drop"
+            );
+            drop(producer);
+            drop(pulsar);
+
+            // recovery stops within one retry delay of the close; allow a few for scheduling
+            tokio::time::sleep(10 * retry_delay).await;
+            let refusals = broker.refusals.load(SeqCst);
+            tokio::time::sleep(10 * retry_delay).await;
+            assert_eq!(
+                broker.refusals.load(SeqCst),
+                refusals,
+                "{refuses:?}: retries after the drop"
+            );
+            assert_eq!(
+                broker.connections.load(SeqCst),
+                0,
+                "{refuses:?}: connections after the drop"
+            );
+            accept.abort();
+        }
     }
 
     #[tokio::test]

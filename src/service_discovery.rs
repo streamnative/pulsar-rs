@@ -35,6 +35,17 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
         &self,
         topic: S,
     ) -> Result<BrokerAddress, ServiceDiscoveryError> {
+        self.lookup_topic_while(topic, || true).await
+    }
+
+    /// Like [`Self::lookup_topic`], but stops retrying `ServiceNotReady` and `MetadataError` once
+    /// `keep_retrying` returns false, and fails with the last error.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub(crate) async fn lookup_topic_while<S: Into<String>>(
+        &self,
+        topic: S,
+        keep_retrying: impl Fn() -> bool,
+    ) -> Result<BrokerAddress, ServiceDiscoveryError> {
         let topic = topic.into();
         let mut proxied_query = false;
         let mut conn = self.manager.get_base_connection().await?;
@@ -78,8 +89,9 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
                             | crate::message::proto::ServerError::MetadataError,
                     )
                 ) {
-                    if operation_retry_options.max_retries.is_none()
-                        || operation_retry_options.max_retries.unwrap() > current_retries
+                    if keep_retrying()
+                        && (operation_retry_options.max_retries.is_none()
+                            || operation_retry_options.max_retries.unwrap() > current_retries)
                     {
                         error!("lookup({}) failed with {:?}, retrying request after {}ms (max_retries = {:?})", topic, error, operation_retry_options.retry_delay.as_millis(), operation_retry_options.max_retries);
                         current_retries += 1;
@@ -87,10 +99,18 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
                             .executor
                             .delay(operation_retry_options.retry_delay)
                             .await;
-                        continue;
-                    } else {
-                        error!("lookup({}) reached max retries", topic);
+                        if keep_retrying() {
+                            continue;
+                        }
                     }
+                    if !keep_retrying() {
+                        debug!("lookup({}) failed with {:?}, not retrying", topic, error);
+                        return Err(ServiceDiscoveryError::Query(
+                            error,
+                            response.message.clone(),
+                        ));
+                    }
+                    error!("lookup({}) reached max retries", topic);
                 }
 
                 error!(
