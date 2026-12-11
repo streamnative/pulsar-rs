@@ -333,6 +333,12 @@ impl SerialId {
         Self::default()
     }
 
+    /// a counter whose first id is `first`: a producer created under a name the
+    /// broker already knows carries on above the last id it stored (deduplication on)
+    pub fn starting_at(first: u64) -> Self {
+        Self(Arc::new(AtomicUsize::new(first as usize)))
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn get(&self) -> u64 {
         self.0.fetch_add(1, Ordering::Relaxed) as u64
@@ -1723,6 +1729,8 @@ pub(crate) mod messages {
                     producer_id,
                     sequence_id,
                     num_messages: message.num_messages_in_batch,
+                    // a batch with its own sequence ids (Producer::send_with_ids)
+                    highest_sequence_id: message.highest_sequence_id,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1747,6 +1755,7 @@ pub(crate) mod messages {
                     encryption_param: message.encryption_param,
                     schema_version: message.schema_version,
                     deliver_at_time: message.deliver_at_time,
+                    highest_sequence_id: message.highest_sequence_id,
                     ..Default::default()
                 },
                 data: message.payload,

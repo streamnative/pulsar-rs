@@ -91,6 +91,12 @@ pub struct Message {
     /// UTC Unix timestamp in milliseconds, time at which the message should be
     /// delivered to consumers
     pub deliver_at_time: ::std::option::Option<i64>,
+    /// the message's sequence id, instead of the producer's own counter. With
+    /// broker deduplication on and a fixed producer name, a message whose id is not
+    /// above the last one the broker stored for that name is dropped as a
+    /// duplicate (its receipt's message id is -1:-1). Ids must increase per
+    /// producer name. Not for batching producers.
+    pub sequence_id: ::std::option::Option<u64>,
 }
 
 /// internal message type carrying options that must be defined
@@ -125,6 +131,11 @@ pub(crate) struct ProducerMessage {
     /// UTC Unix timestamp in milliseconds, time at which the message should be
     /// delivered to consumers
     pub deliver_at_time: ::std::option::Option<i64>,
+    /// See [`Message::sequence_id`].
+    pub sequence_id: ::std::option::Option<u64>,
+    /// a batch's last message's sequence id, which the broker
+    /// deduplicates the batch on ([`Producer::send_with_ids`])
+    pub highest_sequence_id: ::std::option::Option<u64>,
 }
 
 impl From<Message> for ProducerMessage {
@@ -140,6 +151,7 @@ impl From<Message> for ProducerMessage {
             event_time: m.event_time,
             schema_version: m.schema_version,
             deliver_at_time: m.deliver_at_time,
+            sequence_id: m.sequence_id,
             ..Default::default()
         }
     }
@@ -343,6 +355,33 @@ impl<Exe: Executor> Producer<Exe> {
         match &self.inner {
             ProducerInner::Single(p) => p.topic(),
             ProducerInner::Partitioned(p) => &p.topic,
+        }
+    }
+
+    /// send `messages` as one batch, one broker entry: each keeps its own
+    /// sequence id, and the batch carries the first and the highest, which
+    /// the broker deduplicates the whole entry on (a batch whose highest id is
+    /// not above the last stored is dropped; one that is above is stored
+    /// whole, so the caller leaves out what it knows was stored). Every
+    /// message needs a sequence id, increasing. One receipt for the batch.
+    /// Not for batching producers, nor a partitioned topic's.
+    pub async fn send_with_ids(&mut self, messages: Vec<Message>) -> Result<SendFuture, Error> {
+        match &mut self.inner {
+            ProducerInner::Single(p) => p.send_batch_with_ids(messages).await,
+            ProducerInner::Partitioned(_) => Err(ProducerError::Custom(
+                "send_with_ids needs a non-partitioned topic".to_string(),
+            )
+            .into()),
+        }
+    }
+
+    /// the last sequence id the broker had stored for this producer's name
+    /// when it was created (deduplication on); `None` when it had none, or for a
+    /// partitioned topic's producer.
+    pub fn last_sequence_id(&self) -> Option<u64> {
+        match &self.inner {
+            ProducerInner::Single(p) => p.last_sequence_id,
+            ProducerInner::Partitioned(_) => None,
         }
     }
 
@@ -591,6 +630,8 @@ struct TopicProducer<Exe: Executor> {
     batch: Option<Batch>,
     compression: Option<Compression>,
     options: ProducerOptions,
+    /// the broker's last stored sequence id for this name when created
+    last_sequence_id: Option<u64>,
 }
 
 impl<Exe: Executor> TopicProducer<Exe> {
@@ -611,7 +652,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
         let compression = options.compression.clone();
         let mut connection = client.manager.get_connection(&addr).await?;
 
-        let (producer_name, schema_version) = retry_create_producer(
+        let (producer_name, schema_version, last_sequence_id) = retry_create_producer(
             &client,
             &mut connection,
             addr,
@@ -627,7 +668,9 @@ impl<Exe: Executor> TopicProducer<Exe> {
             id: producer_id,
             name: producer_name.clone(),
             options: options.clone(),
-            sequence_id: SerialId::new(),
+            // above what the broker stored for this name, so a restarted producer's
+            // messages are not dropped as duplicates (deduplication on)
+            sequence_id: SerialId::starting_at(last_sequence_id.map_or(0, |id| id + 1)),
             pending: Default::default(),
             state: Mutex::new(ProducerState {
                 connection,
@@ -646,6 +689,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
                 compression,
                 options,
                 batch: None,
+                last_sequence_id,
             });
         }
         let executor = client.executor.clone();
@@ -691,6 +735,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
             }),
             compression,
             options,
+            last_sequence_id,
         })
     }
 
@@ -722,6 +767,58 @@ impl<Exe: Executor> TopicProducer<Exe> {
         self.send_raw(message.into()).await
     }
 
+    /// See [`Producer::send_with_ids`].
+    async fn send_batch_with_ids(&mut self, messages: Vec<Message>) -> Result<SendFuture, Error> {
+        if self.batch.is_some() {
+            return Err(ProducerError::Custom(
+                "send_with_ids needs a producer without batching".to_string(),
+            )
+            .into());
+        }
+        let ids: Vec<u64> = messages.iter().filter_map(|m| m.sequence_id).collect();
+        let (Some(&first), Some(&highest)) = (ids.first(), ids.last()) else {
+            return Err(ProducerError::Custom("send_with_ids: no messages".to_string()).into());
+        };
+        if ids.len() != messages.len() || ids.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(ProducerError::Custom(
+                "send_with_ids: every message needs a sequence id, increasing".to_string(),
+            )
+            .into());
+        }
+        let count = messages.len();
+        let mut payload = Vec::new();
+        for m in messages {
+            let properties = m
+                .properties
+                .into_iter()
+                .map(|(key, value)| proto::KeyValue { key, value })
+                .collect();
+            BatchedMessage {
+                metadata: proto::SingleMessageMetadata {
+                    properties,
+                    partition_key: m.partition_key,
+                    partition_key_b64_encoded: m.partition_key_b64_encoded,
+                    ordering_key: m.ordering_key,
+                    payload_size: m.payload.len() as i32,
+                    event_time: m.event_time,
+                    sequence_id: m.sequence_id,
+                    ..Default::default()
+                },
+                payload: m.payload,
+            }
+            .serialize(&mut payload);
+        }
+        let message = ProducerMessage {
+            payload,
+            num_messages_in_batch: Some(count as i32),
+            sequence_id: Some(first),
+            highest_sequence_id: Some(highest),
+            ..Default::default()
+        };
+        let compressed = compress_message(message, &self.compression)?;
+        self.connection.send(compressed).await
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn send_batch(&mut self) -> Result<(), Error> {
         match &mut self.batch.as_mut().map(|batch| &mut batch.msg_sender) {
@@ -740,6 +837,10 @@ impl<Exe: Executor> TopicProducer<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub(crate) async fn send_raw(&mut self, message: ProducerMessage) -> Result<SendFuture, Error> {
         match &mut self.batch.as_mut().map(|batch| &mut batch.msg_sender) {
+            Some(_) if message.sequence_id.is_some() => Err(ProducerError::Custom(
+                "a message's own sequence_id needs a producer without batching".to_string(),
+            )
+            .into()),
             Some(msg_sender) => {
                 // Per-message schema_version is not supported by the Pulsar
                 // protocol for batched messages. The schema_version is set
@@ -922,7 +1023,9 @@ impl<Exe: Executor> ProducerConnection<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn send(self: &Arc<Self>, mut message: ProducerMessage) -> Result<SendFuture, Error> {
         let deadline = Instant::now() + self.client.operation_retry_options.operation_timeout;
-        let sequence_id = self.sequence_id.get();
+        let sequence_id = message
+            .sequence_id
+            .unwrap_or_else(|| self.sequence_id.get());
         loop {
             let state = self
                 .lock_state(deadline)
@@ -1152,7 +1255,7 @@ impl<Exe: Executor> ProducerConnection<Exe> {
             );
         }
         let broker_address = self.client.lookup_topic(&self.topic).await?;
-        let (_producer_name, schema_version) = retry_create_producer(
+        let (_producer_name, schema_version, _last) = retry_create_producer(
             &self.client,
             &mut state.connection,
             broker_address,
@@ -1856,6 +1959,13 @@ mod tests {
     }
 
     #[test]
+    fn a_counter_starts_where_it_is_told() {
+        let ids = SerialId::starting_at(43);
+        assert_eq!((ids.get(), ids.get()), (43, 44));
+        assert_eq!(SerialId::new().get(), 0);
+    }
+
+    #[test]
     fn message_converts_into_producer_message() {
         let mut props = HashMap::new();
         props.insert("a".to_string(), "1".to_string());
@@ -1871,6 +1981,7 @@ mod tests {
             event_time: Some(42),
             schema_version: Some(vec![9, 9]),
             deliver_at_time: Some(123456789),
+            sequence_id: Some(7),
         };
 
         let pm: ProducerMessage = m.clone().into();
@@ -1884,6 +1995,8 @@ mod tests {
         assert_eq!(pm.event_time, m.event_time);
         assert_eq!(pm.schema_version, m.schema_version);
         assert_eq!(pm.deliver_at_time, m.deliver_at_time);
+        assert_eq!(pm.sequence_id, Some(7));
+        assert!(pm.highest_sequence_id.is_none());
 
         // And defaults that the producer fills later:
         assert!(pm.num_messages_in_batch.is_none());
