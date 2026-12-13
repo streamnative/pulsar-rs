@@ -317,6 +317,7 @@ impl tokio_util::codec::Decoder for Codec {
                     let command = BaseCommand::decode(command_frame.command)?;
 
                     let payload = if !buf.is_empty() {
+                        let (buf, broker_entry_metadata) = broker_entry_metadata_frame(buf)?;
                         let (buf, payload_frame) = payload_frame(buf).map_err(|err| {
                             ConnectionError::Decoding(format!(
                                 "Error decoding payload frame: {err:?}"
@@ -338,6 +339,7 @@ impl tokio_util::codec::Decoder for Codec {
                             Some(Payload {
                                 metadata,
                                 data: buf.to_vec(),
+                                broker_entry_metadata,
                             })
                         } else {
                             return Err(ConnectionError::Decoding(
@@ -444,6 +446,7 @@ impl asynchronous_codec::Decoder for Codec {
                     let command = BaseCommand::decode(command_frame.command)?;
 
                     let payload = if !buf.is_empty() {
+                        let (buf, broker_entry_metadata) = broker_entry_metadata_frame(buf)?;
                         let (buf, payload_frame) = payload_frame(buf).map_err(|err| {
                             ConnectionError::Decoding(format!(
                                 "Error decoding payload frame: {err:?}"
@@ -465,6 +468,7 @@ impl asynchronous_codec::Decoder for Codec {
                             Some(Payload {
                                 metadata,
                                 data: buf.to_vec(),
+                                broker_entry_metadata,
                             })
                         } else {
                             return Err(ConnectionError::Decoding(
@@ -495,6 +499,9 @@ pub struct Payload {
     pub metadata: Metadata,
     /// raw message data
     pub data: Vec<u8>,
+    /// metadata the broker prepends to the entry, such as its index, when its
+    /// broker entry metadata interceptors are enabled
+    pub broker_entry_metadata: Option<BrokerEntryMetadata>,
 }
 
 struct CommandFrame<'a> {
@@ -519,6 +526,27 @@ fn command_frame<'a>(i: &'a [u8]) -> IResult<&'a [u8], CommandFrame<'a>> {
             command,
         },
     ))
+}
+
+const MAGIC_BROKER_ENTRY_METADATA: u16 = 0x0e02;
+
+/// Splits off the optional `0x0e02` broker entry metadata frame that precedes
+/// the `0x0e01` payload frame.
+fn broker_entry_metadata_frame(
+    i: &[u8],
+) -> Result<(&[u8], Option<BrokerEntryMetadata>), ConnectionError> {
+    if !i.starts_with(&MAGIC_BROKER_ENTRY_METADATA.to_be_bytes()) {
+        return Ok((i, None));
+    }
+    let frame = |i| -> IResult<&[u8], &[u8]> {
+        let (i, _) = be_u16(i)?;
+        let (i, size) = be_u32(i)?;
+        take(size)(i)
+    };
+    let (i, metadata) = frame(i).map_err(|err| {
+        ConnectionError::Decoding(format!("Error decoding broker entry metadata: {err:?}"))
+    })?;
+    Ok((i, Some(BrokerEntryMetadata::decode(metadata)?)))
 }
 
 struct PayloadFrame<'a> {
@@ -721,5 +749,37 @@ mod tests {
         let mut output = BytesMut::with_capacity(65);
         Codec.encode(message, &mut output).unwrap();
         assert_eq!(&output, input);
+    }
+
+    #[test]
+    fn parse_payload_with_broker_entry_metadata() {
+        let input: &[u8] = &[
+            0x00, 0x00, 0x00, 0x45, 0x00, 0x00, 0x00, 0x08, 0x08, 0x06, 0x32, 0x04, 0x08, 0x00,
+            0x10, 0x08, // BrokerEntryMetadata { index: 41 }
+            0x0E, 0x02, 0x00, 0x00, 0x00, 0x02, 0x10, 0x29, // payload frame
+            0x0E, 0x01, 0x42, 0x83, 0x54, 0xB5, 0x00, 0x00, 0x00, 0x19, 0x0A, 0x0E, 0x73, 0x74,
+            0x61, 0x6E, 0x64, 0x61, 0x6C, 0x6F, 0x6E, 0x65, 0x2D, 0x30, 0x2D, 0x33, 0x10, 0x08,
+            0x18, 0xBE, 0xC0, 0xFC, 0x84, 0xD2, 0x2C, 0x68, 0x65, 0x6C, 0x6C, 0x6F, 0x2D, 0x70,
+            0x75, 0x6C, 0x73, 0x61, 0x72, 0x2D, 0x38,
+        ];
+
+        let message = Codec.decode(&mut input.into()).unwrap().unwrap();
+        let payload = message.payload.as_ref().unwrap();
+        assert_eq!(
+            payload.broker_entry_metadata,
+            Some(crate::message::proto::BrokerEntryMetadata {
+                broker_timestamp: None,
+                index: Some(41),
+            })
+        );
+        assert_eq!(payload.metadata.producer_name, "standalone-0-3");
+        assert_eq!(payload.data, b"hello-pulsar-8");
+    }
+
+    #[test]
+    fn connect_advertises_broker_entry_metadata_support() {
+        let connect = crate::connection::messages::connect(None, None);
+        let flags = connect.command.connect.unwrap().feature_flags.unwrap();
+        assert_eq!(flags.supports_broker_entry_metadata, Some(true));
     }
 }

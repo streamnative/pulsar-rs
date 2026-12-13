@@ -44,6 +44,22 @@ impl<T> Message<T> {
         &self.message_id.id
     }
 
+    /// Per-topic index the broker assigned to the message, when the broker runs
+    /// `AppendIndexMetadataInterceptor` and exposes broker entry metadata to clients.
+    ///
+    /// The broker indexes an entry by its last message, so a batched message's
+    /// index is offset by its position in the batch.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub fn index(&self) -> Option<u64> {
+        let index = self.payload.broker_entry_metadata.as_ref()?.index?;
+        match (self.message_id.batch_size, self.message_id.id.batch_index) {
+            (Some(size), Some(position)) if size > 0 && position >= 0 => {
+                (index + position as u64 + 1).checked_sub(size as u64)
+            }
+            _ => Some(index),
+        }
+    }
+
     /// Get message key (partition key string as stored in metadata)
     ///
     /// When [`has_base64_encoded_key`](Self::has_base64_encoded_key) is true, this is the
@@ -117,8 +133,30 @@ mod tests {
                     ..Default::default()
                 },
                 data: vec![],
+                broker_entry_metadata: None,
             },
         )
+    }
+
+    #[test]
+    fn index_offsets_batched_messages_from_the_entry_index() {
+        use crate::message::proto::BrokerEntryMetadata;
+
+        let mut msg = message_with_key(None, None);
+        assert_eq!(msg.index(), None);
+
+        msg.payload.broker_entry_metadata = Some(BrokerEntryMetadata {
+            broker_timestamp: None,
+            index: Some(41),
+        });
+        assert_eq!(msg.index(), Some(41));
+
+        // The entry index names the last of its 3 messages: 39, 40, 41.
+        msg.message_id.batch_size = Some(3);
+        for (position, expected) in [(0, 39), (1, 40), (2, 41)] {
+            msg.message_id.id.batch_index = Some(position);
+            assert_eq!(msg.index(), Some(expected));
+        }
     }
 
     #[test]
