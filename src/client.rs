@@ -155,7 +155,7 @@ impl SerializeMessage for &str {
 #[derive(Clone)]
 pub struct Pulsar<Exe: Executor> {
     pub(crate) manager: Arc<ConnectionManager<Exe>>,
-    service_discovery: Arc<ServiceDiscovery<Exe>>,
+    pub(crate) service_discovery: Arc<ServiceDiscovery<Exe>>,
     // this field is an Option to avoid a cyclic dependency between Pulsar
     // and run_producer: the run_producer loop needs a client to create
     // a multitopic producer, this producer stores internally a copy
