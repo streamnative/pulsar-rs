@@ -3,7 +3,7 @@
 use std::{
     fmt::{Display, Formatter},
     fs,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -20,6 +20,17 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::{authentication::Authentication, error::AuthenticationError};
+
+// reqwest applies no timeout by default, so an unresponsive issuer would hang us forever
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .build()
+}
 
 #[derive(Deserialize, Debug, Clone)]
 struct OAuth2PrivateParams {
@@ -236,7 +247,7 @@ impl OAuth2Authentication {
         match &self.token_url {
             Some(url) => Ok(url.clone()),
             None => {
-                let client = reqwest::Client::new();
+                let client = http_client()?;
                 let metadata = CoreProviderMetadata::discover_async(
                     IssuerUrl::from_url(Url::parse(self.params.issuer_url.as_str())?),
                     &client,
@@ -288,7 +299,7 @@ impl OAuth2Authentication {
             request = request.add_scope(Scope::new(scope.clone()));
         }
 
-        let client = reqwest::Client::new();
+        let client = http_client()?;
         let token = request.request_async(&client).await.map_err(|e| {
             let error_message = format!(
                 "token endpoint request failed for issuer [{}] (audience={:?}, scope={:?}): {e:?}",
@@ -307,6 +318,8 @@ impl OAuth2Authentication {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use oauth2::TokenUrl;
 
     use crate::{
@@ -373,5 +386,47 @@ mod tests {
             token: None,
         };
         assert_retriable_error(auth.auth_data().await.unwrap_err());
+    }
+
+    // the clock is paused, so the timeouts elapse without the test waiting for them
+    #[tokio::test(start_paused = true)]
+    async fn unresponsive_issuer_times_out() {
+        // never accepts: the connection is established but no response ever comes
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let issuer_url = format!("http://{}", listener.local_addr().unwrap());
+        let params = OAuth2Params {
+            issuer_url: issuer_url.clone(),
+            credentials_url: "data:application/json;base64,eyJjbGllbnRfaWQiOiJpZCIsImNsaWVudF9zZWNyZXQiOiJzZWNyZXQifQ==".to_string(),
+            audience: None,
+            scope: None,
+        };
+        let private_params = params.read_private_params().unwrap();
+        let limit = Duration::from_secs(120);
+
+        // issuer discovery
+        let mut auth = OAuth2Authentication {
+            params: params.clone(),
+            private_params: None,
+            token_url: None,
+            token: None,
+        };
+        let err = tokio::time::timeout(limit, auth.initialize())
+            .await
+            .expect("issuer discovery hung")
+            .unwrap_err();
+        assert!(matches!(err, AuthenticationError::Custom(_)), "{err:?}");
+
+        // token request
+        let mut auth = OAuth2Authentication {
+            params,
+            private_params: Some(private_params),
+            token_url: Some(TokenUrl::new(format!("{issuer_url}/token")).unwrap()),
+            token: None,
+        };
+        let err = tokio::time::timeout(limit, auth.auth_data())
+            .await
+            .expect("token request hung")
+            .unwrap_err();
+        assert!(matches!(err, AuthenticationError::Retriable(_)), "{err:?}");
     }
 }
